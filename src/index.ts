@@ -8,3 +8,4 @@
 export { mapViewRegistration } from "./mapView";
 export { GeoLinks } from "./geoTransformer";
 export { GeoMapPage } from "./geoMapPage";
+export { GeoMapData } from "./geoMapData";

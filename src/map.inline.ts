@@ -640,357 +640,396 @@ const fillWidthZoom = (el: HTMLElement) =>
     ? clamp(Math.log2(el.clientWidth / 512), MIN_ZOOM, MAX_ZOOM)
     : MIN_ZOOM;
 
-function initGeoMaps(maplibregl: MapLibre) {
-  document.querySelectorAll<HTMLElement>(".geo-map").forEach((node) => {
-    const container = node as HTMLElement & { _geoMap?: MLMap };
-    if (container._geoMap) return;
+type MapElement = HTMLElement & { _geoMap?: MLMap; _geoStarted?: boolean };
 
-    const raw = container.getAttribute("data-geo-markers");
-    if (!raw) return;
-    let markers: GeoMarker[];
-    try {
-      markers = JSON.parse(raw);
-    } catch {
+interface MapData {
+  /** Shared by the markers and details files of one build. */
+  version?: string;
+  markers: GeoMarker[];
+}
+
+async function fetchJson<T>(url: string): Promise<T> {
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`geo-map: ${url}: HTTP ${res.status}`);
+  return (await res.json()) as T;
+}
+
+// A Bases view carries its markers in the page; `/map` has them in a file.
+async function loadMarkers(container: HTMLElement): Promise<MapData> {
+  const src = container.dataset.geoSrc;
+  if (src) return fetchJson<MapData>(src);
+  return { markers: JSON.parse(container.dataset.geoMarkers ?? "[]") };
+}
+
+function initGeoMap(
+  maplibregl: MapLibre,
+  container: MapElement,
+  { markers, version }: MapData,
+) {
+  const items: Indexed[] = markers.map((m) => ({
+    m,
+    medium: mediumOf(m),
+    media: mediaOf(m),
+    roles: m.roles ?? [],
+    from: (m.from ?? []).map((t) => t.toLowerCase()),
+    by: (m.by ?? []).map((t) => t.toLowerCase()),
+    haystack: [
+      m.title,
+      ...(m.sources ?? []).flatMap((s) => [s.title, s.author]),
+      ...(m.from ?? []),
+      ...(m.by ?? []),
+    ]
+      .filter(Boolean)
+      .join("\n")
+      .toLowerCase(),
+  }));
+
+  // Lowercased key → display name, for chips, suggestions and the URL.
+  const names = {
+    works: new Map<string, string>(),
+    authors: new Map<string, string>(),
+  };
+  for (const m of markers) {
+    m.from?.forEach((t) => names.works.set(t.toLowerCase(), t));
+    m.by?.forEach((t) => names.authors.set(t.toLowerCase(), t));
+  }
+  const params = new URLSearchParams(window.location.search);
+  const fromParam = (k: string, known: Map<string, string>) => {
+    const v = (params.get(k) ?? "").trim().toLowerCase();
+    return known.has(v) ? v : "";
+  };
+  const state: FilterState = {
+    media: new Set(MEDIA.map((d) => d.key)),
+    roles: new Set(ROLES.map((d) => d.key)),
+    query: "",
+    from: fromParam("from", names.works),
+    by: fromParam("by", names.authors),
+  };
+
+  const map = new maplibregl.Map({
+    container,
+    style: styleUrl(),
+    center: [0, 25],
+    zoom: 1,
+    minZoom: fillWidthZoom(container),
+    maxZoom: MAX_ZOOM,
+    // The world wraps east–west, so panning past the antimeridian carries on
+    // into the other side of the Pacific instead of hitting a blank edge, and
+    // places near ±180° (Fiji, Samoa, Kiribati) can sit mid-map.
+    renderWorldCopies: true,
+    attributionControl: false,
+  });
+  container._geoMap = map;
+  // Zoom-out stops once one world fills the map's width, so it never shows
+  // several copies of the world side by side.
+  map.on("resize", () => map.setMinZoom(fillWidthZoom(container)));
+  map.addControl(
+    new maplibregl.AttributionControl({ compact: true }),
+    "bottom-right",
+  );
+  map.addControl(
+    new maplibregl.NavigationControl({ showCompass: false }),
+    "top-left",
+  );
+
+  // One popup per map. Hovering a point previews it; clicking (or tapping)
+  // pins it open until the map is clicked, Escape is pressed, or the filters
+  // change. Moving the pointer onto a preview keeps it open for its links.
+  const popup = new maplibregl.Popup({
+    offset: 10,
+    closeButton: false,
+    closeOnClick: false,
+    maxWidth: "min(320px, calc(100vw - 4rem))",
+    // Hover previews must not steal focus (and draw a focus ring on the title).
+    focusAfterOpen: false,
+    className: "geo-popup",
+  });
+  let current: GeoMarker | null = null;
+  let pinned = false;
+  let hideTimer: number | undefined;
+  const cancelHide = () => window.clearTimeout(hideTimer);
+  const scheduleHide = () => {
+    if (pinned) return;
+    cancelHide();
+    hideTimer = window.setTimeout(() => popup.remove(), 200);
+  };
+  const show = (m: GeoMarker) => {
+    cancelHide();
+    if (current === m && popup.isOpen()) return;
+    popup.setLngLat([m.lng, m.lat]).setHTML(popupHtml(m)).addTo(map);
+    current = m;
+    const pe = popup.getElement();
+    pe.addEventListener("mouseenter", cancelHide);
+    pe.addEventListener("mouseleave", scheduleHide);
+  };
+  popup.on("close", () => {
+    pinned = false;
+    current = null;
+  });
+  container.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") popup.remove();
+  });
+
+  // Matching markers as GeoJSON; feature id = index into `markers`.
+  let data: GeoJSON.FeatureCollection = {
+    type: "FeatureCollection",
+    features: [],
+  };
+  const filtered = () => items.filter((x) => matches(x, state));
+  const toGeoJSON = (xs: Indexed[]): GeoJSON.FeatureCollection => ({
+    type: "FeatureCollection",
+    features: xs.map((x) => ({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: [x.m.lng, x.m.lat] },
+      properties: { i: markers.indexOf(x.m), medium: x.medium },
+    })),
+  });
+  const fit = (xs: Indexed[]) => {
+    if (!xs.length) return;
+    if (xs.length === 1) {
+      map.easeTo({
+        center: [xs[0].m.lng, xs[0].m.lat],
+        zoom: Math.max(map.getZoom(), 6),
+      });
       return;
     }
-    if (!markers.length) return;
+    map.fitBounds(wrappedBounds(xs.map((x) => x.m)), {
+      padding: 50,
+      maxZoom: 8,
+      duration: map.loaded() ? 500 : 0,
+    });
+  };
 
-    const items: Indexed[] = markers.map((m) => ({
-      m,
-      medium: mediumOf(m),
-      media: mediaOf(m),
-      roles: m.roles ?? [],
-      from: (m.from ?? []).map((t) => t.toLowerCase()),
-      by: (m.by ?? []).map((t) => t.toLowerCase()),
-      haystack: [
-        m.title,
-        ...(m.sources ?? []).flatMap((s) => [s.title, s.author]),
-        ...(m.from ?? []),
-        ...(m.by ?? []),
-      ]
-        .filter(Boolean)
-        .join("\n")
-        .toLowerCase(),
-    }));
+  // (Re)add the clustered source and its layers. Runs on first load and
+  // again after every theme switch, since setStyle replaces all layers.
+  const addLayers = () => {
+    if (map.getSource("geo")) return;
+    map.addSource("geo", {
+      type: "geojson",
+      data,
+      cluster: true,
+      clusterRadius: 38,
+      clusterMaxZoom: 11,
+    });
+    map.addLayer({
+      id: "geo-clusters",
+      type: "circle",
+      source: "geo",
+      filter: ["has", "point_count"],
+      paint: {
+        "circle-color": CLUSTER_COLOR,
+        "circle-opacity": 0.85,
+        "circle-stroke-color": "#eceff4",
+        "circle-stroke-width": 1.5,
+        "circle-radius": [
+          "step",
+          ["get", "point_count"],
+          13,
+          10,
+          17,
+          50,
+          22,
+          200,
+          28,
+        ],
+      },
+    });
+    map.addLayer({
+      id: "geo-cluster-count",
+      type: "symbol",
+      source: "geo",
+      filter: ["has", "point_count"],
+      layout: {
+        "text-field": ["get", "point_count_abbreviated"],
+        "text-font": ["Noto Sans Bold"],
+        "text-size": 12,
+        "text-allow-overlap": true,
+      },
+      paint: { "text-color": "#eceff4" },
+    });
+    map.addLayer({
+      id: "geo-points",
+      type: "circle",
+      source: "geo",
+      filter: ["!", ["has", "point_count"]],
+      paint: {
+        "circle-color": [
+          "match",
+          ["get", "medium"],
+          ...MEDIA.flatMap((d) => [d.key, d.color]),
+          "#d8dee9",
+        ] as unknown as string,
+        "circle-radius": ["interpolate", ["linear"], ["zoom"], 2, 5, 10, 8],
+        "circle-stroke-color": "#2e3440",
+        "circle-stroke-width": 1.5,
+      },
+    });
+  };
 
-    // Lowercased key → display name, for chips, suggestions and the URL.
-    const names = {
-      works: new Map<string, string>(),
-      authors: new Map<string, string>(),
-    };
-    for (const m of markers) {
-      m.from?.forEach((t) => names.works.set(t.toLowerCase(), t));
-      m.by?.forEach((t) => names.authors.set(t.toLowerCase(), t));
-    }
-    const params = new URLSearchParams(window.location.search);
-    const fromParam = (k: string, known: Map<string, string>) => {
-      const v = (params.get(k) ?? "").trim().toLowerCase();
-      return known.has(v) ? v : "";
-    };
-    const state: FilterState = {
-      media: new Set(MEDIA.map((d) => d.key)),
-      roles: new Set(ROLES.map((d) => d.key)),
-      query: "",
-      from: fromParam("from", names.works),
-      by: fromParam("by", names.authors),
-    };
+  let setStatus: (n: number) => void = () => {};
+  const render = (refit: boolean) => {
+    const xs = filtered();
+    data = toGeoJSON(xs);
+    (
+      map.getSource("geo") as
+        { setData?: (d: GeoJSON.FeatureCollection) => void } | undefined
+    )?.setData?.(data);
+    popup.remove();
+    setStatus(xs.length);
+    syncUrl({
+      from: names.works.get(state.from),
+      by: names.authors.get(state.by),
+    });
+    if (refit) fit(xs);
+  };
 
-    const map = new maplibregl.Map({
+  const wrapper = container.parentElement;
+  if (
+    wrapper &&
+    wrapper.classList.contains("geo-map-wrapper") &&
+    !wrapper.querySelector(".geo-filter:not(.geo-filter-pending)")
+  ) {
+    wrapper.querySelector(".geo-filter-pending")?.remove();
+    setStatus = buildFilterBar(
+      wrapper,
       container,
-      style: styleUrl(),
-      center: [0, 25],
-      zoom: 1,
-      minZoom: fillWidthZoom(container),
-      maxZoom: MAX_ZOOM,
-      // The world wraps east–west, so panning past the antimeridian carries on
-      // into the other side of the Pacific instead of hitting a blank edge, and
-      // places near ±180° (Fiji, Samoa, Kiribati) can sit mid-map.
-      renderWorldCopies: true,
-      attributionControl: false,
-    });
-    container._geoMap = map;
-    // Zoom-out stops once one world fills the map's width, so it never shows
-    // several copies of the world side by side.
-    map.on("resize", () => map.setMinZoom(fillWidthZoom(container)));
-    map.addControl(
-      new maplibregl.AttributionControl({ compact: true }),
-      "bottom-right",
-    );
-    map.addControl(
-      new maplibregl.NavigationControl({ showCompass: false }),
-      "top-left",
-    );
-
-    // One popup per map. Hovering a point previews it; clicking (or tapping)
-    // pins it open until the map is clicked, Escape is pressed, or the filters
-    // change. Moving the pointer onto a preview keeps it open for its links.
-    const popup = new maplibregl.Popup({
-      offset: 10,
-      closeButton: false,
-      closeOnClick: false,
-      maxWidth: "min(320px, calc(100vw - 4rem))",
-      // Hover previews must not steal focus (and draw a focus ring on the title).
-      focusAfterOpen: false,
-      className: "geo-popup",
-    });
-    let current: GeoMarker | null = null;
-    let pinned = false;
-    let hideTimer: number | undefined;
-    const cancelHide = () => window.clearTimeout(hideTimer);
-    const scheduleHide = () => {
-      if (pinned) return;
-      cancelHide();
-      hideTimer = window.setTimeout(() => popup.remove(), 200);
-    };
-    const show = (m: GeoMarker) => {
-      cancelHide();
-      if (current === m && popup.isOpen()) return;
-      popup.setLngLat([m.lng, m.lat]).setHTML(popupHtml(m)).addTo(map);
-      current = m;
-      const pe = popup.getElement();
-      pe.addEventListener("mouseenter", cancelHide);
-      pe.addEventListener("mouseleave", scheduleHide);
-    };
-    popup.on("close", () => {
-      pinned = false;
-      current = null;
-    });
-    container.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") popup.remove();
-    });
-
-    // Matching markers as GeoJSON; feature id = index into `markers`.
-    let data: GeoJSON.FeatureCollection = {
-      type: "FeatureCollection",
-      features: [],
-    };
-    const filtered = () => items.filter((x) => matches(x, state));
-    const toGeoJSON = (xs: Indexed[]): GeoJSON.FeatureCollection => ({
-      type: "FeatureCollection",
-      features: xs.map((x) => ({
-        type: "Feature",
-        geometry: { type: "Point", coordinates: [x.m.lng, x.m.lat] },
-        properties: { i: markers.indexOf(x.m), medium: x.medium },
-      })),
-    });
-    const fit = (xs: Indexed[]) => {
-      if (!xs.length) return;
-      if (xs.length === 1) {
+      items,
+      state,
+      names,
+      render,
+      (m) => {
+        // A place picked from search: zoom in close and pin its popup.
+        pinned = false;
+        show(m);
+        pinned = true;
+        const lift = Math.min(120, container.clientHeight / 4);
         map.easeTo({
-          center: [xs[0].m.lng, xs[0].m.lat],
-          zoom: Math.max(map.getZoom(), 6),
+          center: [m.lng, m.lat],
+          zoom: Math.max(map.getZoom(), 9),
+          offset: [0, -lift],
+          duration: 600,
         });
-        return;
-      }
-      map.fitBounds(wrappedBounds(xs.map((x) => x.m)), {
-        padding: 50,
-        maxZoom: 8,
-        duration: map.loaded() ? 500 : 0,
-      });
-    };
-
-    // (Re)add the clustered source and its layers. Runs on first load and
-    // again after every theme switch, since setStyle replaces all layers.
-    const addLayers = () => {
-      if (map.getSource("geo")) return;
-      map.addSource("geo", {
-        type: "geojson",
-        data,
-        cluster: true,
-        clusterRadius: 38,
-        clusterMaxZoom: 11,
-      });
-      map.addLayer({
-        id: "geo-clusters",
-        type: "circle",
-        source: "geo",
-        filter: ["has", "point_count"],
-        paint: {
-          "circle-color": CLUSTER_COLOR,
-          "circle-opacity": 0.85,
-          "circle-stroke-color": "#eceff4",
-          "circle-stroke-width": 1.5,
-          "circle-radius": [
-            "step",
-            ["get", "point_count"],
-            13,
-            10,
-            17,
-            50,
-            22,
-            200,
-            28,
-          ],
-        },
-      });
-      map.addLayer({
-        id: "geo-cluster-count",
-        type: "symbol",
-        source: "geo",
-        filter: ["has", "point_count"],
-        layout: {
-          "text-field": ["get", "point_count_abbreviated"],
-          "text-font": ["Noto Sans Bold"],
-          "text-size": 12,
-          "text-allow-overlap": true,
-        },
-        paint: { "text-color": "#eceff4" },
-      });
-      map.addLayer({
-        id: "geo-points",
-        type: "circle",
-        source: "geo",
-        filter: ["!", ["has", "point_count"]],
-        paint: {
-          "circle-color": [
-            "match",
-            ["get", "medium"],
-            ...MEDIA.flatMap((d) => [d.key, d.color]),
-            "#d8dee9",
-          ] as unknown as string,
-          "circle-radius": ["interpolate", ["linear"], ["zoom"], 2, 5, 10, 8],
-          "circle-stroke-color": "#2e3440",
-          "circle-stroke-width": 1.5,
-        },
-      });
-    };
-
-    let setStatus: (n: number) => void = () => {};
-    const render = (refit: boolean) => {
-      const xs = filtered();
-      data = toGeoJSON(xs);
-      (
-        map.getSource("geo") as
-          { setData?: (d: GeoJSON.FeatureCollection) => void } | undefined
-      )?.setData?.(data);
-      popup.remove();
-      setStatus(xs.length);
-      syncUrl({
-        from: names.works.get(state.from),
-        by: names.authors.get(state.by),
-      });
-      if (refit) fit(xs);
-    };
-
-    const wrapper = container.parentElement;
-    if (
-      wrapper &&
-      wrapper.classList.contains("geo-map-wrapper") &&
-      !wrapper.querySelector(".geo-filter")
-    ) {
-      setStatus = buildFilterBar(
-        wrapper,
-        container,
-        items,
-        state,
-        names,
-        render,
-        (m) => {
-          // A place picked from search: zoom in close and pin its popup.
-          pinned = false;
-          show(m);
-          pinned = true;
-          const lift = Math.min(120, container.clientHeight / 4);
-          map.easeTo({
-            center: [m.lng, m.lat],
-            zoom: Math.max(map.getZoom(), 9),
-            offset: [0, -lift],
-            duration: 600,
-          });
-        },
-      );
-    }
-
-    map.on("style.load", addLayers);
-    map.on("load", () => {
-      addLayers();
-      render(false);
-      fitInitial();
-    });
-
-    map.on("mouseenter", "geo-points", (e) => {
-      map.getCanvas().style.cursor = "pointer";
-      const f = e.features?.[0];
-      if (f && !pinned) show(markers[f.properties?.i as number]);
-    });
-    map.on("mouseleave", "geo-points", () => {
-      map.getCanvas().style.cursor = "";
-      scheduleHide();
-    });
-    map.on(
-      "mouseenter",
-      "geo-clusters",
-      () => (map.getCanvas().style.cursor = "pointer"),
+      },
     );
-    map.on(
-      "mouseleave",
-      "geo-clusters",
-      () => (map.getCanvas().style.cursor = ""),
-    );
-    map.on("click", (e) => {
-      const hit = map.queryRenderedFeatures(e.point, {
-        layers: ["geo-points", "geo-clusters"],
-      });
-      const f = hit[0];
-      if (!f) {
-        popup.remove();
-        return;
-      }
-      if (f.layer.id === "geo-clusters") {
-        const src = map.getSource("geo") as unknown as {
-          getClusterExpansionZoom: (id: number) => Promise<number>;
-        };
-        const center = (f.geometry as GeoJSON.Point).coordinates as [
-          number,
-          number,
-        ];
-        src
-          .getClusterExpansionZoom(f.properties?.cluster_id as number)
-          .then((zoom) => map.easeTo({ center, zoom: zoom + 0.5 }))
-          .catch(() => map.easeTo({ center, zoom: map.getZoom() + 2 }));
-        return;
-      }
-      const m = markers[f.properties?.i as number];
-      if (pinned && current === m) {
-        popup.remove();
-        return;
-      }
-      pinned = false;
-      show(m);
-      pinned = true;
-      // Bring the pinned place to just above centre so its popup fits the map.
-      const lift = Math.min(120, container.clientHeight / 4);
-      map.easeTo({ center: [m.lng, m.lat], offset: [0, -lift], duration: 300 });
-    });
+  }
 
-    // A `?from=` link zooms to that work's places; otherwise frame everything.
-    const fitInitial = () => {
-      map.resize();
-      fit(state.from || state.by ? filtered() : items);
-    };
-    // The bases view-switcher keeps inactive views hidden, so the container can
-    // be zero-size at init; fit again once it has a size.
-    if (container.clientHeight === 0 && typeof ResizeObserver !== "undefined") {
-      const ro = new ResizeObserver(() => {
-        if (container.clientHeight > 0) {
-          fitInitial();
-          ro.disconnect();
-        }
-      });
-      ro.observe(container);
-    }
+  map.on("style.load", addLayers);
+  map.on("load", () => {
+    addLayers();
+    render(false);
+    fitInitial();
   });
+
+  map.on("mouseenter", "geo-points", (e) => {
+    map.getCanvas().style.cursor = "pointer";
+    const f = e.features?.[0];
+    if (f && !pinned) show(markers[f.properties?.i as number]);
+  });
+  map.on("mouseleave", "geo-points", () => {
+    map.getCanvas().style.cursor = "";
+    scheduleHide();
+  });
+  map.on(
+    "mouseenter",
+    "geo-clusters",
+    () => (map.getCanvas().style.cursor = "pointer"),
+  );
+  map.on(
+    "mouseleave",
+    "geo-clusters",
+    () => (map.getCanvas().style.cursor = ""),
+  );
+  map.on("click", (e) => {
+    const hit = map.queryRenderedFeatures(e.point, {
+      layers: ["geo-points", "geo-clusters"],
+    });
+    const f = hit[0];
+    if (!f) {
+      popup.remove();
+      return;
+    }
+    if (f.layer.id === "geo-clusters") {
+      const src = map.getSource("geo") as unknown as {
+        getClusterExpansionZoom: (id: number) => Promise<number>;
+      };
+      const center = (f.geometry as GeoJSON.Point).coordinates as [
+        number,
+        number,
+      ];
+      src
+        .getClusterExpansionZoom(f.properties?.cluster_id as number)
+        .then((zoom) => map.easeTo({ center, zoom: zoom + 0.5 }))
+        .catch(() => map.easeTo({ center, zoom: map.getZoom() + 2 }));
+      return;
+    }
+    const m = markers[f.properties?.i as number];
+    if (pinned && current === m) {
+      popup.remove();
+      return;
+    }
+    pinned = false;
+    show(m);
+    pinned = true;
+    // Bring the pinned place to just above centre so its popup fits the map.
+    const lift = Math.min(120, container.clientHeight / 4);
+    map.easeTo({ center: [m.lng, m.lat], offset: [0, -lift], duration: 300 });
+  });
+
+  // A `?from=` link zooms to that work's places; otherwise frame everything.
+  const fitInitial = () => {
+    map.resize();
+    fit(state.from || state.by ? filtered() : items);
+  };
+  // The bases view-switcher keeps inactive views hidden, so the container can
+  // be zero-size at init; fit again once it has a size.
+  if (container.clientHeight === 0 && typeof ResizeObserver !== "undefined") {
+    const ro = new ResizeObserver(() => {
+      if (container.clientHeight > 0) {
+        fitInitial();
+        ro.disconnect();
+      }
+    });
+    ro.observe(container);
+  }
+
+  // Popup text comes after the map is up; a popup already open is refreshed.
+  const detailsUrl = container.dataset.geoDetails;
+  if (detailsUrl) {
+    map.once("load", () => {
+      fetchJson<{ version?: string; details: Partial<GeoMarker>[] }>(detailsUrl)
+        .then((file) => {
+          // A deploy landed between the two requests: rows wouldn't line up.
+          if (file.version !== version) return;
+          file.details.forEach((d, i) => Object.assign(markers[i], d));
+          if (current && popup.isOpen()) popup.setHTML(popupHtml(current));
+        })
+        .catch((e) => console.error(e));
+    });
+  }
 }
 
 async function run() {
   // Cheap guard: on non-map pages this is the only work the shim does.
-  if (!document.querySelector(".geo-map")) return;
-  try {
-    const maplibregl = await loadMapLibre();
-    initGeoMaps(maplibregl);
-  } catch (e) {
-    console.error(e);
-  }
+  const containers = Array.from(
+    document.querySelectorAll<MapElement>(".geo-map"),
+  ).filter((c) => !c._geoStarted);
+  await Promise.all(
+    containers.map(async (container) => {
+      container._geoStarted = true;
+      try {
+        const [maplibregl, data] = await Promise.all([
+          loadMapLibre(),
+          loadMarkers(container),
+        ]);
+        // The reader may have moved on to another page in the meantime.
+        if (container.isConnected && data.markers.length)
+          initGeoMap(maplibregl, container, data);
+      } catch (e) {
+        container._geoStarted = false;
+        console.error(e);
+      }
+    }),
+  );
 }
 
 // Quartz emits `nav` on first load and on every SPA navigation.

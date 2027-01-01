@@ -27,6 +27,40 @@
   margin-bottom: 0.6rem;
 }
 
+// Until the script builds the filter bar, hold its height so the map below
+// doesn't jump. The steps follow how the bar wraps at each width.
+.geo-filter-pending {
+  display: block;
+  container-type: inline-size;
+
+  &::before {
+    content: "";
+    display: block;
+    height: 119px;
+  }
+
+  @container (max-width: 719px) {
+    &::before {
+      height: 151px;
+    }
+  }
+  @container (max-width: 519px) {
+    &::before {
+      height: 182px;
+    }
+  }
+  @container (max-width: 379px) {
+    &::before {
+      height: 214px;
+    }
+  }
+  @container (max-width: 309px) {
+    &::before {
+      height: 246px;
+    }
+  }
+}
+
 .geo-search {
   flex: 1 1 12rem;
   min-width: 10rem;

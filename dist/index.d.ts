@@ -1,4 +1,4 @@
-import { QuartzTransformerPlugin, QuartzPageTypePlugin } from '@quartz-community/types';
+import { QuartzTransformerPlugin, QuartzPageTypePlugin, QuartzEmitterPlugin } from '@quartz-community/types';
 
 declare const mapViewRegistration: {
     id: string;
@@ -45,9 +45,11 @@ declare module "vfile" {
     }
 }
 
+type LinkResolution = "absolute" | "relative" | "shortest";
+
 interface GeoMapPageOptions {
     /** Link resolution strategy; should match crawl-links. Default "shortest". */
-    linkResolution?: "absolute" | "relative" | "shortest";
+    linkResolution?: LinkResolution;
     /** Page title. Default "Map". */
     title?: string;
     /** Meta/link-preview description for the page. */
@@ -64,4 +66,14 @@ interface GeoMapPageOptions {
  */
 declare const GeoMapPage: QuartzPageTypePlugin<GeoMapPageOptions>;
 
-export { GeoLinks, GeoMapPage, mapViewRegistration };
+/**
+ * Emitter: writes the `/map` page's markers to two JSON files instead of the
+ * page's HTML, which ran to megabytes on a site with thousands of places.
+ *  - DATA_FILE: what the map and its filters need. Loaded with the map.
+ *  - DETAILS_FILE: popup summaries and sources. Loaded once the map is up.
+ * Both carry the same `version`, so the client can tell when a deploy between
+ * the two requests left it with files that don't belong together.
+ */
+declare const GeoMapData: QuartzEmitterPlugin;
+
+export { GeoLinks, GeoMapData, GeoMapPage, mapViewRegistration };

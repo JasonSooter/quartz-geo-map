@@ -73,6 +73,10 @@ Rebuild the plugin after edits: `cd plugins/geo-map && npm run build` (commits
   ~2.3 KB shim ships in the shared postscript; the library itself is never in a
   site-wide bundle.
 - The map CSS is injected only on pages with a map view.
+- `/map` keeps its markers out of the page's HTML. The build writes two files:
+  `static/geoMap.json` (what the map and filters need, loaded with the map) and
+  `static/geoMapDetails.json` (popup summaries and sources, loaded once the map
+  is up).
 
 ## Publishing `.base` files
 
