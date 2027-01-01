@@ -121,10 +121,13 @@ title shows every place it mentions.
     title: Map
     description: Every place mentioned in the books, articles and videos I read.
     socialImage: map-og.jpg # under quartz/static/, or an absolute URL
+    poster: map-poster # quartz/static/map-poster-{wide,narrow}-{light,dark}.webp
 ```
 
 `description` fills the page's meta and link-preview description. `socialImage`
-sets its link-preview image; without it, og-image falls back to its default.
+sets its link-preview image; without it, og-image falls back to its default. `poster` names still
+images of the map that fill its box until the live map has loaded; `narrow` is
+used up to 600px wide.
 
 ## Clustering and filters
 

@@ -59,6 +59,11 @@ interface GeoMapPageOptions {
      * folder (e.g. "map-og.jpg"). Without one, og-image falls back to its default.
      */
     socialImage?: string;
+    /**
+     * Still images of the map, shown until the live one is drawn over them: a base
+     * path under `static/`. "map-poster" uses map-poster-{wide,narrow}-{light,dark}.webp.
+     */
+    poster?: string;
 }
 /**
  * Page type that generates a single virtual `/map` page aggregating every
