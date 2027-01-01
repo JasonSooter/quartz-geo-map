@@ -316,3 +316,24 @@ function originalLinks(raw: string): Map<string, string> {
   }
   return out;
 }
+
+/** Site-root paths of the `/map` page's data files (see geoMapData.ts). */
+export const DATA_FILE = "static/geoMap.json";
+export const DETAILS_FILE = "static/geoMapDetails.json";
+
+/** The parts of a marker only its popup shows. */
+export type GeoDetails = Pick<GeoMarker, "summary" | "sources" | "moreSources">;
+
+/** Separate what the map and filters need from what only popups show. */
+export function splitMarkers(markers: GeoMarker[]): {
+  points: GeoMarker[];
+  details: GeoDetails[];
+} {
+  const points: GeoMarker[] = [];
+  const details: GeoDetails[] = [];
+  for (const { summary, sources, moreSources, ...point } of markers) {
+    points.push(point);
+    details.push({ summary, sources, moreSources });
+  }
+  return { points, details };
+}

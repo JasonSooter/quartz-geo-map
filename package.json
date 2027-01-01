@@ -50,6 +50,7 @@
     "displayName": "Geo Map",
     "category": [
       "transformer",
+      "emitter",
       "pageType",
       "component"
     ],
