@@ -173,6 +173,8 @@ function mediaOf(marker: GeoMarker): string[] {
 /** Everything the filters need, computed once per marker. */
 interface Indexed {
   m: GeoMarker;
+  /** Position in the markers array. */
+  i: number;
   /** Primary medium: drives the marker's colour and suggestion chips. */
   medium: string;
   /** Every medium the marker matches in the Medium filter. */
@@ -666,8 +668,9 @@ function initGeoMap(
   container: MapElement,
   { markers, version }: MapData,
 ) {
-  const items: Indexed[] = markers.map((m) => ({
+  const items: Indexed[] = markers.map((m, i) => ({
     m,
+    i,
     medium: mediumOf(m),
     media: mediaOf(m),
     roles: m.roles ?? [],
@@ -781,7 +784,7 @@ function initGeoMap(
     features: xs.map((x) => ({
       type: "Feature",
       geometry: { type: "Point", coordinates: [x.m.lng, x.m.lat] },
-      properties: { i: markers.indexOf(x.m), medium: x.medium },
+      properties: { i: x.i, medium: x.medium },
     })),
   });
   const fit = (xs: Indexed[]) => {

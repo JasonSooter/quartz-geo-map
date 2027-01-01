@@ -23,6 +23,19 @@ interface GeoMapPageOptions {
    * folder (e.g. "map-og.jpg"). Without one, og-image falls back to its default.
    */
   socialImage?: string;
+  /**
+   * Still images of the map, shown until the live one is drawn over them: a base
+   * path under `static/`. "map-poster" uses map-poster-{wide,narrow}-{light,dark}.webp.
+   */
+  poster?: string;
+}
+
+/** Backgrounds for the map's box; only the one that applies is downloaded. */
+function posterCss(base: string): string {
+  const rule = (size: string, theme: string) =>
+    `:root[saved-theme="${theme}"] .geo-map{background-image:url("${base}-${size}-${theme}.webp")}`;
+  const both = (size: string) => rule(size, "light") + rule(size, "dark");
+  return `.geo-map{background-position:center;background-size:cover}${both("wide")}@media (max-width:600px){${both("narrow")}}`;
 }
 
 const GeoMapBody: QuartzComponentConstructor = () => {
@@ -37,6 +50,7 @@ const GeoMapBody: QuartzComponentConstructor = () => {
     const empty =
       collectMarkers(allFiles, pageSlug, linkResolution).length === 0;
     const root = pathToRoot(pageSlug);
+    const poster = (fileData as { geoMapPoster?: string }).geoMapPoster;
 
     return (
       <div class="geo-map-wrapper">
@@ -47,6 +61,13 @@ const GeoMapBody: QuartzComponentConstructor = () => {
           </div>
         ) : (
           <>
+            {poster && (
+              <style
+                dangerouslySetInnerHTML={{
+                  __html: posterCss(`${root}/static/${poster}`),
+                }}
+              />
+            )}
             {/* Holds the filter bar's place, so the map doesn't jump when the
                 script fills it in. */}
             <div class="geo-filter geo-filter-pending" />
@@ -76,7 +97,7 @@ export const GeoMapPage: QuartzPageTypePlugin<GeoMapPageOptions> = (opts) => ({
   match: ({ fileData }) => "isGeoMapPage" in fileData,
   generate(): VirtualPage[] {
     const title = opts?.title ?? "Map";
-    const { description, socialImage } = opts ?? {};
+    const { description, socialImage, poster } = opts ?? {};
     return [
       {
         slug: MAP_SLUG,
@@ -90,6 +111,7 @@ export const GeoMapPage: QuartzPageTypePlugin<GeoMapPageOptions> = (opts) => ({
           },
           ...(description ? { description } : {}),
           isGeoMapPage: true,
+          ...(poster ? { geoMapPoster: poster } : {}),
         },
       },
     ];
